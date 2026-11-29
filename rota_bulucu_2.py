@@ -15,13 +15,16 @@ KULLANIM:
     result = assistant.get_route_with_alternatives("Xyz Sokak", "Kadıköy")
 """
 
+import os
 import re
 import googlemaps
 from typing import Dict, List, Optional, Tuple
 from datetime import datetime, timedelta
 from enum import Enum
+from dotenv import load_dotenv
 
-API_KEY = "YOUR_GOOGLE_MAPS_API_KEY"
+load_dotenv()
+API_KEY = os.getenv("GOOGLE_MAPS_API_KEY")
 
 
 class TransportMode(Enum):
@@ -53,7 +56,7 @@ class LocationFinder:
             Alternatif lokasyonlar listesi
         """
         try:
-            results = self.gmaps.geocode(address=location)
+            results = self.gmaps.geocode(address=location, region='tr')
 
             alternatives = []
             for i, result in enumerate(results[:max_results]):
@@ -147,6 +150,7 @@ class RouteProvider:
                 mode='transit',
                 departure_time=departure_dt,
                 language='tr',
+                region='tr',
                 alternatives=True
             )
 
@@ -172,6 +176,12 @@ class RouteProvider:
                     'message': '❌ Rota bulunamadı',
                     'start': start,
                     'end': end
+                }
+            elif 'REQUEST_DENIED' in error_msg:
+                return {
+                    'status': 'error',
+                    'message': '❌ Google Maps isteği reddetti: Google Cloud projesinde faturalandırma '
+                               '(billing) açık değil ya da Directions API etkin değil.'
                 }
             else:
                 return {
@@ -434,6 +444,11 @@ class RouteAssistant:
             print(f"\n{formatted}")
             return formatted
 
+        # Hata (ör. billing kapalı): önceden bu durum hiç ele alınmıyordu ve None dönüyordu
+        if route_data['status'] == 'error':
+            print(f"\n{route_data['message']}")
+            return route_data['message']
+
             # Rota bulunamadı - alternatif bul
         if route_data['status'] == 'not_found':
                 print("\n⚠️  Rota bulunamadı - alternatifler aranıyor...\n")
@@ -447,33 +462,15 @@ class RouteAssistant:
                     print("❌ Başlangıç ve varış için uygun alternatif bulunamadı.")
                     return route_data['message']
 
-                # DURUM 1: Sadece başlangıç bulunamadı
+                # DURUM 1: Başlangıç bulunamadı (önceden burada varışın alternatifleri gösteriliyordu)
                 if not start_alts and end_alts:
-                    print(self.formatter.format_alternatives(
-                        self.location_finder.get_location_type(end),
-                        end_alts,
-                        end
-                    ))
-                    selected_idx = self._get_user_choice(len(end_alts))
-                    if selected_idx:
-                        new_end = end_alts[selected_idx - 1]['formatted_address']
-                        print(f"\n✓ Seçilen varış: {new_end}")
-                        return self.get_route_with_alternatives(start, new_end, departure_time, day, detailed)
-                    return route_data['message']
+                    print(f"❌ Başlangıç noktası bulunamadı: '{start}'")
+                    return f"❌ Başlangıç noktası bulunamadı: '{start}'"
 
-                # DURUM 2: Sadece varış bulunamadı
+                # DURUM 2: Varış bulunamadı
                 if not end_alts and start_alts:
-                    print(self.formatter.format_alternatives(
-                        self.location_finder.get_location_type(start),
-                        start_alts,
-                        start
-                    ))
-                    selected_idx = self._get_user_choice(len(start_alts))
-                    if selected_idx:
-                        new_start = start_alts[selected_idx - 1]['formatted_address']
-                        print(f"\n✓ Seçilen başlangıç: {new_start}")
-                        return self.get_route_with_alternatives(new_start, end, departure_time, day, detailed)
-                    return route_data['message']
+                    print(f"❌ Varış noktası bulunamadı: '{end}'")
+                    return f"❌ Varış noktası bulunamadı: '{end}'"
 
                 # DURUM 3: İkisi de bulundu ama aralarında rota yok
                 print("⚠️  Başlangıç ve bitiş bulundu ancak aralarında rota yok.")

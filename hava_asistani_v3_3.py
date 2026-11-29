@@ -23,12 +23,14 @@ import time
 import random
 from typing import Dict, List, Optional, Tuple
 from datetime import datetime, timedelta
+from dotenv import load_dotenv
 from geopy.geocoders import Nominatim
 from pymeteosource.api import Meteosource
 from pymeteosource.types import tiers, sections, langs, units
 
 # ==================== AYARLAR ====================
-API_KEY = "YOUR_METEOSOURCE_API_KEY"
+load_dotenv()
+API_KEY = os.getenv("METEOSOURCE_API_KEY")
 CACHE_FILE = "location_cache.json"
 
 # ==================== VERİTABANLARI ====================
@@ -55,7 +57,9 @@ NON_LOCATION_WORDS = {
     'şurası', 'yağacak', 'yağıcak', 'yağdı', 'yağıyor', 'yağma', 'yağmur',
     'devam', 'değişecek', 'sürecek', 'bekleniyor', 'belli',
     'görünüyor', 'muhtemel', 'kuvvetli', 'hakimiyet', 'öğlen', 'oglen',
-    'sabah', 'akşam', 'aksam', 'gece'
+    'sabah', 'akşam', 'aksam', 'gece',
+    'güzel', 'çok', 'durumu', 'soğuk', 'sıcak', 'güneşli', 'karlı', 'yağmurlu',
+    'rüzgarlı', 'bulutlu', 'nasıldı', 'merhaba', 'acaba', 'şemsiye', 'mont', 'dün', 'dun'
 }
 
 WEATHER_KEYWORDS = {
@@ -63,7 +67,7 @@ WEATHER_KEYWORDS = {
     'bulutlu', 'sis', 'sisli', 'rüzgar', 'rüzgarlı', 'fırtına', 'fırtınalı',
     'sağanak', 'sıcak', 'sıcaklığı', 'soğuk', 'soğukluğu', 'sıcaklık', 'derece',
     'nem', 'nemli', 'meteoroloji', 'tahmin', 'tahminince', 'yağış', 'yağışlı',
-    'dolu', 'dolulu'
+    'dolu', 'dolulu', 'yağacak', 'yağıyor', 'yağar', 'şemsiye', 'mont'
 }
 
 TIME_KEYWORDS = {
@@ -101,17 +105,52 @@ def turkish_lower(text: str) -> str:
     return text.lower()
 
 
+def turkish_title(text: str) -> str:
+    """'izmir' -> 'İzmir' (normal title() 'Izmir' yapıyor)"""
+    text = turkish_lower(text)
+    if not text:
+        return text
+    first = {'i': 'İ', 'ı': 'I'}.get(text[0], text[0].upper())
+    return first + text[1:]
+
+
+def soru_kelimeleri(text: str) -> List[str]:
+    """Cümleyi kelimelere ayır, 'yağmurlumu' gibi bitişik soruları da ekle"""
+    words = [w.strip('.,?!;:') for w in turkish_lower(text).split()]
+    glued = [w[:-2] for w in words if w[-2:] in ('mı', 'mi', 'mu', 'mü') and len(w) > 4]
+    return words + glued
+
+
 def is_weather_related(text: str) -> bool:
     """Cümlenin hava durumu ile ilgili olup olmadığını kontrol et"""
-    text_lower = turkish_lower(text)
-    return any(keyword in text_lower for keyword in WEATHER_KEYWORDS)
+    return any(word in WEATHER_KEYWORDS for word in soru_kelimeleri(text))
 
 
 def is_yes_no_question(text: str) -> bool:
     """Cümlenin evet/hayır sorusu olup olmadığını kontrol et"""
     text_lower = turkish_lower(text)
-    patterns = ['mı', 'mi', 'mu', 'mü', 'var mı', 'yok mu', 'olacak mı']
-    return any(p in text_lower for p in patterns) or text.strip().endswith('?')
+    if re.search(r'\b(mı|mi|mu|mü)\b', text_lower):
+        return True
+    words = [w.strip('.,?!;:') for w in text_lower.split()]
+    return any(w[-2:] in ('mı', 'mi', 'mu', 'mü') and w[:-2] in WEATHER_KEYWORDS for w in words)
+
+
+def yer_eki(location: str) -> str:
+    """Büyük ünlü uyumuna göre 'Kadıköy'de', 'Ankara'da', 'Beşiktaş'ta'"""
+    low = turkish_lower(location)
+    son_unlu = next((c for c in reversed(low) if c in 'aeıioöuü'), 'e')
+    unlu = 'a' if son_unlu in 'aıou' else 'e'
+    unsuz = 't' if low[-1] in 'fstkçşhp' else 'd'
+    n = 'n' if ' ' in low and low[-1] in 'ıiuü' else ''  # Galata Kulesi'nde
+    return f"{location}'{n}{unsuz}{unlu}"
+
+
+def cevabi_duzelt(response: str, location: str) -> str:
+    """'Kadıköy'da' -> 'Kadıköy'de', çift boşlukları sil, ilk harfi büyüt"""
+    response = response.replace(f"{location}'da", yer_eki(location))
+    response = re.sub(r' +', ' ', response).strip()
+    response = re.sub(r'([!.] )(\w)', lambda m: m.group(1) + turkish_title(m.group(2)), response)
+    return turkish_title(response[:1]) + response[1:]
 
 
 # ==================== OPTİMİZE CEVAP MOTORU ====================
@@ -347,7 +386,7 @@ class OptimizedResponseEngine:
             time_prefix = f"{time_str} "
 
         # Final cümle (LOKASYON + ZAMAN + SICAKLIK + HAVA + EMOJİ)
-        response = f"{time_phrase} {loc_str} {time_prefix}hava {temp}°C ve {weather_tr}. {emoji}".strip()
+        response = f"{time_phrase} {loc_str} {time_prefix}hava {round(temp)}°C ve {weather_tr}. {emoji}".strip()
 
         # İlk harfi büyük yap
         if response:
@@ -412,21 +451,21 @@ class OptimizedResponseEngine:
         else:
             weather_tr = OptimizedResponseEngine.get_simple_weather_tr(summary)
             emoji = OptimizedResponseEngine.get_weather_emoji(summary, temp)
-            return f"{location}'da hava {temp}°C ve {weather_tr}. {emoji}"
+            return f"{time_phrase} {location}'da hava {round(temp)}°C ve {weather_tr}. {emoji}"
 
     @staticmethod
     def generate_technical_details(temp, summary, weather_obj):
         """📊 TEKNİK DETAYLAR ŞABLONU"""
-        feels_like = getattr(weather_obj, 'feels_like', 'N/A')
-        humidity = getattr(weather_obj, 'humidity', 'N/A')
+        # Hissedilen sıcaklık ve nem ücretsiz pakette gelmiyor (hep N/A yazıyordu), yerine yağış eklendi
         wind = getattr(weather_obj, 'wind', None)
         wind_speed = getattr(wind, 'speed', 'N/A') if wind else 'N/A'
+        precip = getattr(weather_obj, 'precipitation', None)
+        precip_val = getattr(precip, 'total', 0) if precip else 0
 
         return (
             f"\n📊 Teknik Detaylar:\n"
-            f"   🌡️  Sıcaklık: {temp}°C\n"
-            f"   🤔 Hissedilen: {feels_like}°C\n"
-            f"   💧 Nem: {humidity}%\n"
+            f"   🌡️  Sıcaklık: {round(temp, 1)}°C\n"
+            f"   💧 Yağış: {precip_val} mm\n"
             f"   💨 Rüzgar: {wind_speed} m/s\n"
             f"   ☁️  Durum: {summary}"
         )
@@ -443,14 +482,10 @@ class WeatherAssistant:
         self.last_location = None
         self.geolocator = Nominatim(user_agent="weather_app_turkey_v6.2")
         self.weather_api = Meteosource(API_KEY, tiers.FREE)
+        # Kesme işaretsiz yazılan kelimeler için sadece bulunma ekleri ("kadıköyde").
+        # "a", "e", "ın" gibi ekler "Ankara" -> "Ankar" hatasına sebep oluyordu.
         self.city_suffixes = [
-            "ta", "da", "daki", "taki", "'ta", "'da", "'daki", "'taki",
-            "te", "de", "deki", "teki", "'te", "'de", "'deki", "'teki",
-            "tan", "dan", "'tan", "'dan", "ten", "den", "'ten", "'den",
-            "ya", "ye", "'ya", "'ye", "a", "e", "'a", "'e",
-            "nın", "nin", "nun", "nün", "'nın", "'nin", "'nun", "'nün",
-            "ın", "in", "un", "ün", "'ın", "'in", "'un", "'ün",
-            "nda", "nde", "'nda", "'nde"
+            "daki", "deki", "taki", "teki", "nda", "nde", "da", "de", "ta", "te"
         ]
 
     def _load_cache(self):
@@ -467,6 +502,17 @@ class WeatherAssistant:
         text_lower = turkish_lower(text)
         words = text.split()
         potential_locations = []
+
+        # Kesme işareti olan kelime kesin yer adıdır: İzmir'de, Galata Kulesi'nde
+        for idx, word in enumerate(words):
+            word_clean = word.strip('.,?!;:').replace('’', "'")
+            if "'" in word_clean:
+                root = word_clean.split("'")[0]
+                if len(root) >= 3 and turkish_lower(root) not in NON_LOCATION_WORDS:
+                    if idx > 0 and words[idx - 1][:1].isupper() and turkish_lower(words[idx - 1]) not in NON_LOCATION_WORDS:
+                        return f"{words[idx - 1]} {root}"
+                    return turkish_title(root) if root.islower() else root
+
         for word in words:
             word_clean = word.strip('.,?!;:')
             word_lower = turkish_lower(word_clean)
@@ -484,16 +530,11 @@ class WeatherAssistant:
                 if word_lower.endswith(suffix):
                     root = word_lower[:-len(suffix)]
                     if len(root) >= 3:
-                        potential_locations.append(root.title())
-                        break
-                elif "'" in word_lower:
-                    root = word_lower.split("'")[0]
-                    if len(root) >= 3:
-                        potential_locations.append(root.title())
+                        potential_locations.append(turkish_title(root))
                         break
             else:
                 if len(word_clean) >= 3 and word_lower not in WEATHER_KEYWORDS:
-                    potential_locations.append(word_clean.title())
+                    potential_locations.append(turkish_title(word_clean))
 
         return potential_locations[0] if potential_locations else None
 
@@ -544,7 +585,10 @@ class WeatherAssistant:
         time.sleep(1)
 
         try:
-            location = self.geolocator.geocode(location_name, language='tr')
+            # Önce Türkiye'de ara (yoksa "Kartal" Macaristan'a gidiyordu), bulamazsa dünyada ara
+            location = self.geolocator.geocode(location_name, language='tr', country_codes='tr')
+            if not location:
+                location = self.geolocator.geocode(location_name, language='tr')
 
             if not location:
                 print("✗ Konum bulunamadı")
@@ -653,9 +697,9 @@ class WeatherAssistant:
         else:
             # time_phrase PARAMETRESI EKLE
             response = OptimizedResponseEngine.generate_simple_response(
-                location, time_str, temp, summary, time_phrase)
+                location, "", temp, summary, time_phrase)
 
-        print(response)
+        print(cevabi_duzelt(response, location))
 
         tech_details = OptimizedResponseEngine.generate_technical_details(
             temp, summary, target_hour
@@ -679,7 +723,7 @@ class WeatherAssistant:
             print(f"⚠️ {time_ref.title()} için tahmin bulunamadı")
             return
 
-        avg_temp = sum(getattr(h, 'temperature', 0) for h in relevant_hours) / len(relevant_hours)
+        avg_temp = round(sum(getattr(h, 'temperature', 0) for h in relevant_hours) / len(relevant_hours), 1)
         first_summary = getattr(relevant_hours[0], 'summary', 'Cloudy')
         # --- BURADA ZAMAN DİLİMİ METNİNİ HAZIRLA: ---
         time_phrase = OptimizedResponseEngine.get_time_phrase(time_ref, hour)
@@ -691,7 +735,7 @@ class WeatherAssistant:
             response = OptimizedResponseEngine.generate_simple_response(
             location, "", avg_temp, first_summary, time_phrase)
 
-        print(response)
+        print(cevabi_duzelt(response, location))
 
         tech_details = OptimizedResponseEngine.generate_technical_details(
             avg_temp, first_summary, relevant_hours[0]
@@ -717,21 +761,27 @@ class WeatherAssistant:
             else:
                 # time_phrase PARAMETRESI EKLE
                 response = OptimizedResponseEngine.generate_simple_response(
-                    location, time_str, temp, summary, time_phrase)
+                    location, "", temp, summary, time_phrase)
 
-            print(response)
+            print(cevabi_duzelt(response, location))
 
             tech_details = OptimizedResponseEngine.generate_technical_details(
                 temp, summary, current
             )
             print(tech_details)
 
-        elif time_ref == 'tomorrow' and len(daily) > 1 and hasattr(daily[1], "all_day"):
-            min_temp = getattr(daily[1].all_day, 'temperature_min', 15)
-            max_temp = getattr(daily[1].all_day, 'temperature_max', 25)
-            weather = getattr(daily[1].all_day, 'weather', 'Cloudy')
+        else:
+            # Önceden sadece "yarın" vardı, hafta sonu ve gün isimleri cevapsız kalıyordu
+            gun = self.get_day_index(time_ref)
+            if gun is None or gun >= len(daily) or not hasattr(daily[gun], "all_day"):
+                print("⚠️ Bu zaman için tahmin yok (sadece bugünden itibaren 7 gün görülebiliyor)")
+                return
 
-            avg_temp = (min_temp + max_temp) / 2
+            min_temp = getattr(daily[gun].all_day, 'temperature_min', 15)
+            max_temp = getattr(daily[gun].all_day, 'temperature_max', 25)
+            weather = getattr(daily[gun].all_day, 'weather', 'Cloudy')
+
+            avg_temp = round((min_temp + max_temp) / 2, 1)
 
             # --- BURAYA EKLE: ZAMANı HAZIRLA ---
             time_phrase = OptimizedResponseEngine.get_time_phrase(time_ref, None)
@@ -739,18 +789,30 @@ class WeatherAssistant:
             if is_yes_no:
                 # time_phrase PARAMETRESI EKLE
                 response = OptimizedResponseEngine.generate_yes_no_response(
-                    turkish_lower(query), avg_temp, weather, daily[1].all_day, location, time_phrase)
+                    turkish_lower(query), avg_temp, weather, daily[gun].all_day, location, time_phrase)
             else:
                 # time_phrase PARAMETRESI EKLE
                 response = OptimizedResponseEngine.generate_simple_response(
-                    location, 'yarın', avg_temp, weather, time_phrase)
+                    location, '', avg_temp, weather, time_phrase)
 
-            print(response)
+            print(cevabi_duzelt(response, location))
 
             tech_details = OptimizedResponseEngine.generate_technical_details(
-                avg_temp, weather, daily[1].all_day
+                avg_temp, weather, daily[gun].all_day
             )
             print(tech_details)
+
+    def get_day_index(self, time_ref: str) -> Optional[int]:
+        """Günlük tahmin listesinde kaçıncı gün: 0 = bugün, 1 = yarın ..."""
+        days = ['monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday', 'sunday']
+        today = datetime.now().weekday()
+        if time_ref == 'tomorrow':
+            return 1
+        if time_ref == 'weekend':
+            return 0 if today == 6 else (5 - today) % 7
+        if time_ref in days:
+            return (days.index(time_ref) - today) % 7
+        return None
 
     def process_query(self, user_input: str):
         """Ana işlem"""
@@ -795,7 +857,7 @@ class WeatherAssistant:
 
 # ==================== MAIN ====================
 
-def main(soru):
+def main():
     """Ana program"""
     print("=" * 70)
     print("🤖 TÜRKÇE HAVA DURUMU ASİSTANI v6.2 - OPTİMİZE VERSİYON")
@@ -810,20 +872,18 @@ def main(soru):
     print("  Evet/Hayır: 'Ankara'da yağmur var mı?' → Hayır, Ankara'da yağmur yok. 😊")
     print("=" * 70)
 
+    # Asistan bir kere oluşturuluyor, böylece son sorulan şehir hatırlanıyor
     assistant = WeatherAssistant()
 
-
-    if soru.lower() in ['q', 'quit', 'exit', 'çık']:
-        print("\n👋 Görüşmek üzere! İyi günler! 🌤️")
-        i = 1
-    if not soru:
-        i = 0
-
-    assistant.process_query(soru)
+    while True:
+        soru = input("\n💬 Sorunuzu girin (çıkmak için 'q'): ").strip()
+        if soru.lower() in ['q', 'quit', 'exit', 'çık']:
+            print("\n👋 Görüşmek üzere! İyi günler! 🌤️")
+            break
+        if not soru:
+            continue
+        assistant.process_query(soru)
 
 
 if __name__ == "__main__":
-    while i == 0:
-        i = 0
-        user_input = input("\n💬 Sorunuzu girin (çıkmak için 'q'): ").strip()
-        main(user_input)
+    main()

@@ -5,10 +5,14 @@
 ==================================================
 """
 
+import os
 import re
 from typing import Optional, Tuple
 from datetime import datetime, timedelta
+from dotenv import load_dotenv
 from rota_bulucu_2 import RouteAssistant
+
+load_dotenv()
 
 # ==================== SABITLER ====================
 
@@ -22,7 +26,8 @@ NON_LOCATION_WORDS = {
     'pazar', 'pazartesi', 'salı', 'çarşamba', 'perşembe', 'cuma', 'cumartesi',
     'sabah', 'aksam', 'akşam', 'gece', 'öğlen', 'ogle', 'öğleden', 'ogleden',
     'da', 'de', 'dan', 'den', 'tan', 'ten', 'ya', 'ye', 'na', 'ne',
-    'a', 'e', 'ı', 'i', 'u', 'ü', 'ben', 'sen', 'o', 'beni'
+    'a', 'e', 'ı', 'i', 'u', 'ü', 'ben', 'sen', 'o', 'beni',
+    'gidilir', 'istiyorum', 'gidebilirim', 'ulaşırım', 'varırım'
 }
 
 LOCATION_KEYWORDS = {
@@ -57,7 +62,7 @@ LOCATION_KEYWORDS = {
 
 START_SUFFIXES = [
     'dan', 'den', 'tan', 'ten',
-    "'dan", "'den", "'tan", "'ten"
+    "'dan", "'den", "'tan", "'ten", "'ndan", "'nden"
 ]
 
 END_SUFFIXES = [
@@ -65,6 +70,9 @@ END_SUFFIXES = [
     'a', 'e',  # tek harfli yönelme
     'na', 'ne',  # kaynaşmalı
 ]
+
+# Kesme işaretli yönelme ekleri: Kadıköy'e, Bostancı'ya, Eminönü'ne
+APOSTROPHE_END_SUFFIXES = ["a", "e", "ya", "ye", "na", "ne"]
 
 
 # ==================== YARDIMCI FONKSİYONLAR ====================
@@ -83,11 +91,66 @@ def remove_punctuation(text: str) -> str:
 
 def remove_unwanted(text: str) -> str:
     """Noktalama işaretlerini kaldır ve istenmeyen kelimeleri çıkar"""
-    text = re.sub(r"[.,?!;:'\"]", '', text)
+    # Kesme işareti artık silinmiyor: "Kadıköy'e" -> "Kadıköye" -> "Kadıkö" hatası buradan geliyordu
+    text = re.sub(r"[.,?!;:\"]", '', text).replace('’', "'")
     unwanted = NON_LOCATION_WORDS
-    pattern = r'\b(' + '|'.join(unwanted) + r')\b'
+    pattern = r"(?<![\w'])(" + '|'.join(unwanted) + r")(?![\w'])"
     text = re.sub(pattern, '', text, flags=re.IGNORECASE)
     return ' '.join(text.split())
+
+
+def varis_eki_kes(word: str) -> str:
+    """'kadıköye' -> 'kadıköy', 'bostancıya' -> 'bostancı', 'eminönüne' -> 'eminönü'"""
+    if "'" in word:
+        return word.split("'")[0]
+    low = turkish_lower(word)
+    vowels = 'aeıioöuü'
+    if len(low) >= 4 and low.endswith(('na', 'ne')) and low[-3] in 'ıiuü':
+        return word[:-2]
+    if len(low) >= 4 and low.endswith(('ya', 'ye')) and low[-3] in vowels:
+        if turkish_lower(word[:-1]).endswith(('öy', 'oy', 'üy')):
+            return word[:-1]
+        return word[:-2]
+    if len(low) >= 4 and low.endswith(('a', 'e')) and low[-2] not in vowels:
+        return word[:-1]
+    return word
+
+
+def onceki_kelimeler(words: list, idx: int, root: str) -> str:
+    """'Sabiha Gökçen Havalimanı'na' -> önceki büyük harfli kelimeleri de ekle"""
+    parts = [root]
+    for prev in reversed(words[:idx]):
+        if prev[:1].isupper() and "'" not in prev and not any(c.isdigit() for c in prev):
+            parts.insert(0, prev)
+        else:
+            break
+    return ' '.join(p[:1].upper() + p[1:] for p in parts)
+
+
+def zaman_bul(query: str) -> Tuple[Optional[str], str]:
+    """'yarın sabah' -> ('08:00', 'tomorrow'), 'akşam 7'de' -> ('19:00', 'today')"""
+    q = turkish_lower(query)
+    day = 'tomorrow' if re.search(r'\byar[ıi]n\b', q) else 'today'
+    saat = None
+    m = (re.search(r'saat\s*(\d{1,2})(?:[:.](\d{2}))?', q)
+         or re.search(r'\b(\d{1,2})[:.](\d{2})\b', q)
+         or re.search(r"\b(\d{1,2})'?(?:da|de|ta|te)\b", q))
+    if m:
+        groups = m.groups()
+        hour = int(groups[0])
+        minute = int(groups[1]) if len(groups) > 1 and groups[1] else 0
+        if re.search(r'\b(akşam|aksam|gece|öğleden)\b', q) and hour < 12:
+            hour += 12
+        if hour <= 23:
+            saat = f"{hour:02d}:{minute:02d}"
+    else:
+        for kelime, s in [('sabah', '08:00'), ('öğlen', '12:00'), ('akşam', '19:00'), ('aksam', '19:00'), ('gece', '22:00')]:
+            if re.search(rf'\b{kelime}\b', q):
+                saat = s
+                break
+    if saat is None and day == 'tomorrow':
+        saat = datetime.now().strftime('%H:%M')
+    return saat, day
 
 
 def is_location_keyword(word: str) -> bool:
@@ -129,22 +192,31 @@ def extract_locations_sentence_parsing(query: str) -> Tuple[Optional[str], Optio
                 print(f"   ✓ Suffix '{suffix}' bulundu: '{word}'")
 
                 word_without_suffix = word[:-len(suffix)]
+                # "eminönünden" -> "eminönün" değil "eminönü" (iyelikten gelen n)
+                if "'" not in word and turkish_lower(word_without_suffix).endswith(('ın', 'in', 'un', 'ün')):
+                    word_without_suffix = word_without_suffix[:-1]
                 print(f"   ✓ Kelime - Suffix: '{word_without_suffix}'")
 
-                if idx > 0:
-                    prev_word = words[idx - 1]
-                    start = f"{prev_word.capitalize()} {word_without_suffix.capitalize()}"
-                else:
-                    start = word_without_suffix.capitalize()
+                # Önceki kelime sadece büyük harfliyse eklenir ("İTÜ Ayazağa"), "9'da Şişli" olmasın
+                start = onceki_kelimeler(words, idx, word_without_suffix)
 
                 print(f"   ✅ BAŞLANGIÇ: {start}")
 
-                remaining_words = words[idx + 1:]
+                # Başlangıçtan önceki kelimeler de aranıyor: "Kadıköy'e Taksim'den" gibi ters sıra
+                start_first_idx = idx - (len(start.split()) - 1)
+                remaining_words = words[:start_first_idx] + words[idx + 1:]
                 print(f"   📝 Kalan: {remaining_words}")
 
                 if not remaining_words:
                     print(f"   ⚠️ Kalan kelime yok")
                     return start, end
+
+                # Kesme işaretli varış: Kadıköy'e, Bostancı'ya, Galata Kulesi'ne
+                for end_idx, end_word in enumerate(remaining_words):
+                    if "'" in end_word and turkish_lower(end_word.split("'", 1)[1]) in APOSTROPHE_END_SUFFIXES:
+                        end = onceki_kelimeler(remaining_words, end_idx, end_word.split("'")[0])
+                        print(f"   ✅ VARMIŞ: {end}")
+                        return start, end
 
                 # End suffix'i ara
                 for end_idx, end_word in enumerate(remaining_words):
@@ -195,6 +267,7 @@ def extract_locations_regex_fallback(query: str, base_start, base_end) -> Tuple[
 
     real_query = remove_punctuation(query).strip()
     query = remove_unwanted(query).strip()
+    end = None  # tanımlı değildi, tek yer söylenince UnboundLocalError veriyordu
 
     start_pattern = r"(\b[A-ZÇĞİÖŞÜa-zçğıöşü]+(?:\s+[A-ZÇĞİÖŞÜa-zçğıöşü]+)*)['\s]*(?:dan|den|tan|ten|ağadan|ığından|ından|adan|ıdan)"
 
@@ -213,12 +286,7 @@ def extract_locations_regex_fallback(query: str, base_start, base_end) -> Tuple[
 
         if end_match:
             matched_word = end_match.group(0).strip()
-            for suffix in sorted(END_SUFFIXES, key=len, reverse=True):
-                if matched_word.lower().endswith(suffix):
-                    end = matched_word[:-len(suffix)]
-                    break
-            else:
-                end = matched_word
+            end = varis_eki_kes(matched_word).capitalize()
         else:
             end = None
 
@@ -231,8 +299,13 @@ def extract_locations_regex_fallback(query: str, base_start, base_end) -> Tuple[
             end = location_words[1].capitalize()
             print(f"   ✅ BAŞLANGIÇ (fallback): {start}")
         elif location_words:
-            start = location_words[0].capitalize()
-            print(f"   ✅ BAŞLANGIÇ (fallback): {start}")
+            # Tek kelime yönelme ekliyse ("Kadıköye") varış noktasıdır, başlangıç değil
+            word = location_words[0]
+            if varis_eki_kes(word) != word:
+                end = varis_eki_kes(word).capitalize()
+            else:
+                start = word.capitalize()
+                print(f"   ✅ BAŞLANGIÇ (fallback): {start}")
 
     if end:
         print(f"   ✅ VARMIŞ (regex): {end}")
@@ -307,19 +380,22 @@ Varış: {end or 'Bulunamadı'}
 
     try:
         # Rota asistanı çalıştır
-        API_KEY = "YOUR_GOOGLE_MAPS_API_KEY"
+        API_KEY = os.getenv("GOOGLE_MAPS_API_KEY")
         assistant = RouteAssistant(API_KEY)
 
-        # Rota bilgisi al
-        result = assistant.get_route(start, end, detailed=False)
+        # "yarın sabah", "saat 9" gibi zamanlar artık rotaya aktarılıyor
+        departure_time, day = zaman_bul(query)
 
-        # Eğer result None ise
-        if result is None:
+        # Rota bilgisi al
+        result = assistant.get_route(start, end, departure_time=departure_time, day=day, detailed=False)
+
+        # Önceden hata olunca None dönüyordu ve "ROTA BULUNDU" yazılıyordu
+        if result is None or result.startswith("❌"):
             return f"""
-✅ ROTA BULUNDU
+❌ ROTA ALINAMADI
 📍 {start} → {end}
 
-(Detaylar RouteAssistant tarafından print edildi)
+{result or 'Bilinmeyen hata'}
 """
 
         return f"""
